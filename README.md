@@ -72,6 +72,10 @@ Dynamic unit count (1-99). Configure via Elementor widget or shortcode attrs. Ch
 
 ## REST API
 
+`POST /wp-json/crm/v1/hvac/checklist-submit` stays public so the `[hvac_checklist]` form works without a WordPress login. The shortcode prints a `wp_rest` nonce on `data-nonce` and localizes the same value as `HVACChecklistConfig.restNonce`. The browser sends it as `X-WP-Nonce`. A missing or invalid nonce returns 403. Each connecting address may submit 5 reports per 10 minutes; the next request returns 429 with `Retry-After`.
+
+`GET /wp-json/crm/v1/hvac/client-search?q=` stays public for that form. `q` must be at least 3 characters (shorter queries return 400). Each result is `{id, name}` only: `name` is the client's first and last name, or the company name when there is no personal name. Email, address, and other client fields are not returned, and email is not a search field. Each connecting address may search 30 times per 5 minutes (429, `Retry-After`). The checklist searches with the typed text after a 250ms pause. It does not call the endpoint with an empty `q`. Choosing a result does not prefill Property from an address. `client_source="url_param"` still fills Property on the server from `?client_id=`.
+
 ```
 POST /wp-json/crm/v1/hvac/checklist-submit
 Content-Type: application/json
@@ -108,7 +112,7 @@ Response: `{"success":true, "message":"Report submitted successfully.", "submiss
 Additional endpoints:
 - `GET /wp-json/crm/v1/hvac/submissions` — paginated submissions list
 - `GET /wp-json/crm/v1/hvac/submissions/{id}` — single submission with units and signoffs
-- `GET /wp-json/crm/v1/hvac/client-search?q=...` — public client search
+- `GET /wp-json/crm/v1/hvac/client-search?q=...` — public client search (`id` and `name` only, minimum 3 characters, 30 requests per 5 minutes per address)
 
 ## Seeding Flow
 
