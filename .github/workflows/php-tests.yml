@@ -1,0 +1,33 @@
+name: PHP tests
+
+on:
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  php:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: PHP syntax check
+        run: |
+          set -euo pipefail
+          find . -name '*.php' -not -path './.git/*' -print0 | xargs -0 -n1 php -l
+
+      - name: Run tests
+        run: |
+          set -euo pipefail
+          shopt -s nullglob
+          found=0
+          for f in tests/*-test.php; do
+            found=1
+            php "$f"
+          done
+          if [ "$found" -ne 1 ]; then
+            echo "No PHP tests found under tests/" >&2
+            exit 1
+          fi
