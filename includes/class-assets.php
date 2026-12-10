@@ -43,10 +43,6 @@ class Assets {
             return;
         }
 
-        wp_localize_script('hvac-checklist-core', 'HVACChecklistConfig', [
-            'restUrl'    => rest_url('crm/v1/hvac/checklist-submit'),
-            'restNonce'  => wp_create_nonce('wp_rest'),
-            'businessId' => (int) get_option('service_os_crm_business_id', 0),
-        ]);
+        Public_Checklist::localize_checklist_script();
     }
 }
