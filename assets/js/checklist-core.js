@@ -37,6 +37,13 @@ HVACChecklist.init = function(wid, items, unitCount, allowAdd, maxUnits, clientS
   var wrap = document.getElementById(wid);
   if (!wrap) return;
 
+  this._clientSearchUrl = wrap.getAttribute('data-client-search-url') ||
+    (window.HVACChecklistConfig && HVACChecklistConfig.clientSearchUrl) ||
+    '/wp-json/crm/v1/hvac/client-search';
+  if (!this._nonce && window.HVACChecklistConfig && HVACChecklistConfig.restNonce) {
+    this._nonce = HVACChecklistConfig.restNonce;
+  }
+
   // Build units HTML
   this._buildUnits();
 
@@ -55,9 +62,9 @@ HVACChecklist.init = function(wid, items, unitCount, allowAdd, maxUnits, clientS
     if (u1) u1.classList.add('hvac-open');
   }
 
-  // Load clients if needed
-  if (clientSource === 'search_dropdown') {
-    this._loadClients();
+  // Search clients as the technician types. Do not prefetch with an empty query.
+  if (clientSource && clientSource !== 'none') {
+    this._bindClientSearch();
   }
 };
 
@@ -248,20 +255,60 @@ HVACChecklist._setStatus = function(u, status) {
   this._saveData();
 };
 
-// ── CLIENT SELECT DROPDOWN ─────────────────────────────────────────────────
-HVACChecklist._loadClients = function() {
+// ── CLIENT SEARCH ──────────────────────────────────────────────────────────
+HVACChecklist._bindClientSearch = function() {
   var self = this;
   var wid = self._wid;
+  var input = document.getElementById('hvac_client_search_' + wid);
   var select = document.getElementById('hvac_client_select_' + wid);
   if (!select) return;
 
   var params = new URLSearchParams(window.location.search);
   var cid = params.get('client_id');
-  if (cid) select.setAttribute('data-prefill-id', cid);
+  if (cid) {
+    select.setAttribute('data-prefill-id', cid);
+    var prefillId = parseInt(cid, 10);
+    if (prefillId) {
+      self._selectedClientId = prefillId;
+      select.innerHTML = '<option value="' + prefillId + '" selected>Client #' + prefillId + '</option>';
+    }
+  }
+  if (!input) return;
 
-  fetch('/wp-json/crm/v1/hvac/client-search?q=')
-    .then(function(r) { return r.json(); })
+  input.addEventListener('input', function() {
+    var q = input.value.trim();
+    if (self._clientSearchTimer) clearTimeout(self._clientSearchTimer);
+    if (q.length < 3) {
+      return;
+    }
+    self._clientSearchTimer = setTimeout(function() {
+      self._searchClients(q);
+    }, 250);
+  });
+};
+
+HVACChecklist._searchClients = function(q) {
+  var self = this;
+  var wid = self._wid;
+  var select = document.getElementById('hvac_client_select_' + wid);
+  if (!select || !q) return;
+
+  var url = self._clientSearchUrl || '/wp-json/crm/v1/hvac/client-search';
+  var joiner = url.indexOf('?') === -1 ? '?' : '&';
+  fetch(url + joiner + 'q=' + encodeURIComponent(q), { credentials: 'same-origin' })
+    .then(function(r) {
+      if (r.status === 429) {
+        select.innerHTML = '<option value="">Too many searches. Please wait and try again.</option>';
+        return null;
+      }
+      if (!r.ok) {
+        select.innerHTML = '<option value="">No clients found</option>';
+        return null;
+      }
+      return r.json();
+    })
     .then(function(data) {
+      if (data === null) return;
       var list = Array.isArray(data) ? data : [];
       if (list.length === 0) {
         select.innerHTML = '<option value="">No clients found</option>';
@@ -269,22 +316,26 @@ HVACChecklist._loadClients = function() {
       }
       var html = '<option value="">— Select Client —</option>';
       list.forEach(function(c) {
-        var name = ((c.first_name || '') + ' ' + (c.last_name || '')).trim();
-        html += '<option value="' + c.id + '" data-address="' + HVACChecklist._escAttr(c.address || '') + '">' +
-          HVACChecklist._escHtml(name) + (c.company ? ' — ' + HVACChecklist._escHtml(c.company) : '') +
-          '</option>';
+        var name = c.name || (((c.first_name || '') + ' ' + (c.last_name || '')).trim());
+        if (!name) name = 'Client #' + c.id;
+        html += '<option value="' + HVACChecklist._escAttr(c.id) + '">' + HVACChecklist._escHtml(name) + '</option>';
       });
       select.innerHTML = html;
       self._clientList = list;
 
-      var prefillId = parseInt(select.getAttribute('data-prefill-id'));
+      var prefillId = parseInt(select.getAttribute('data-prefill-id'), 10);
       if (prefillId) {
-        select.value = prefillId;
-        HVACChecklist._onClientSelect(wid);
+        var match = Array.prototype.some.call(select.options, function(opt) {
+          return String(opt.value) === String(prefillId);
+        });
+        if (match) {
+          select.value = String(prefillId);
+          HVACChecklist._onClientSelect(wid);
+        }
       }
     })
     .catch(function(err) {
-      console.error('HVAC client load error:', err);
+      console.error('HVAC client search error:', err);
     });
 };
 
@@ -296,14 +347,14 @@ HVACChecklist._onClientSelect = function(wid) {
   var option = select.options[select.selectedIndex];
   if (!option || !option.value) return;
 
+  // Search results are id + display name only, so there is no address to copy.
+  // A legacy option may still carry data-address; use it only when present and
+  // the technician has not already typed a property.
   var address = option.getAttribute('data-address') || '';
   var propEl = document.getElementById('hvac_ji_property_' + over);
-  var contractEl = document.getElementById('hvac_ji_contract_' + over);
-
   if (propEl && !propEl.value && address) propEl.value = address;
-  if (contractEl && !contractEl.value) contractEl.value = '';
 
-  this._selectedClientId = parseInt(option.value);
+  this._selectedClientId = parseInt(option.value, 10);
   this._saveData();
 };
 
@@ -506,8 +557,8 @@ HVACChecklist.submitREST = function(widOverride, storageKeyOverride) {
     signed_at: clientSigDate ? clientSigDate.value : '',
   });
 
-  var restUrl = this._restUrl || '/wp-json/crm/v1/hvac/checklist-submit';
-  var nonce = this._nonce || '';
+  var restUrl = this._restUrl || (window.HVACChecklistConfig && HVACChecklistConfig.restUrl) || '/wp-json/crm/v1/hvac/checklist-submit';
+  var nonce = this._nonce || (window.HVACChecklistConfig && HVACChecklistConfig.restNonce) || '';
 
   fetch(restUrl, {
     method: 'POST',

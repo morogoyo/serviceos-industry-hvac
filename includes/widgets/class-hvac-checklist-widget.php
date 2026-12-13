@@ -317,5 +317,7 @@ class HVAC_Checklist_Widget extends Widget_Base {
             file_exists($init_file) ? filemtime($init_file) : SERVICEOS_IP_VERSION,
             true
         );
+
+        \ServiceOS_Industry_Plugin\Public_Checklist::localize_checklist_script();
     }
 }

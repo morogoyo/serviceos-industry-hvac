@@ -9,6 +9,80 @@ class Public_Checklist {
 
     const MODULE_SLUG = 'hvac';
 
+    /**
+     * Capability required to read checklist submissions.
+     *
+     * ServiceOS CRM does not register a custom capability. Every CRM admin
+     * menu, including industry module pages, is registered with manage_options
+     * (service-os-crm/src/Admin/class-menu.php). CRM REST controllers only
+     * check is_user_logged_in(), which would expose technician names and
+     * signatures to any authenticated account. manage_options is the capability
+     * that already gates the Field Checklists screen. The harness reads these
+     * routes with rest_do_request() during that screen's render, so the
+     * logged-in administrator still passes.
+     */
+    const SUBMISSIONS_CAPABILITY = 'manage_options';
+
+    const SUBMISSIONS_PER_PAGE_DEFAULT = 20;
+    const SUBMISSIONS_PER_PAGE_MAX = 100;
+
+    /**
+     * Columns safe to return for a submission. raw_json is intentionally absent.
+     * technician_name is not stored here; it is the users.display_name alias.
+     */
+    const SUBMISSION_COLUMNS = [
+        'id',
+        'uuid',
+        'ji_contract',
+        'ji_wo',
+        'ji_property',
+        'ji_date',
+        'ji_tech',
+        'ji_visit',
+        'property_address',
+        'date_of_service',
+        'work_order',
+        'contract_number',
+        'visit_type',
+        'technician_id',
+        'client_id',
+        'created_at',
+    ];
+
+    const UNIT_COLUMNS = [
+        'id',
+        'submission_id',
+        'unit_number',
+        'item_index',
+        'checked',
+        'equipment_type',
+        'serial_number',
+        'model_number',
+        'checks_json',
+        'sup',
+        'ret',
+        'dt',
+        'fs',
+        'supply_temp',
+        'return_temp',
+        'delta_t',
+        'filter_size',
+        'notes',
+        'init',
+        'status',
+    ];
+
+    const SIGNOFF_COLUMNS = [
+        'id',
+        'submission_id',
+        'item_label',
+        'checked',
+        'signoff_type',
+        'printed_name',
+        'signature_data',
+        'signed_at',
+    ];
+
     public static function register() {
         // Shortcodes wait until init 100 so the harness (init 99) has registered the module row.
         add_action('init', [__CLASS__, 'register_shortcodes'], 100);
@@ -60,13 +134,13 @@ class Public_Checklist {
         register_rest_route('crm/v1', '/hvac/submissions', [
             'methods' => 'GET',
             'callback' => [__CLASS__, 'handle_get_submissions'],
-            'permission_callback' => '__return_true',
+            'permission_callback' => [__CLASS__, 'can_read_submissions'],
         ]);
 
         register_rest_route('crm/v1', '/hvac/submissions/(?P<id>\d+)', [
             'methods' => 'GET',
             'callback' => [__CLASS__, 'handle_get_submission_detail'],
-            'permission_callback' => '__return_true',
+            'permission_callback' => [__CLASS__, 'can_read_submissions'],
         ]);
 
         register_rest_route('crm/v1', '/hvac/client-search', [
@@ -237,6 +311,7 @@ class Public_Checklist {
      data-client-source="<?php echo esc_attr($client_source); ?>"
      data-storage-key="<?php echo esc_attr($storage_key); ?>"
      data-rest-url="<?php echo esc_url($rest_url); ?>"
+     data-client-search-url="<?php echo esc_url(rest_url('crm/v1/hvac/client-search')); ?>"
      data-nonce="<?php echo esc_attr($nonce); ?>">
 
   <div class="hvac-header">
@@ -262,8 +337,9 @@ class Public_Checklist {
     <div class="hvac-section-label">▸ Job Information</div>
     <?php if ($client_source !== 'none'): ?>
     <div class="hvac-client-select">
-      <label>Client</label>
-      <select id="hvac_client_select_<?php echo esc_attr($wid); ?>" 
+      <label for="hvac_client_search_<?php echo esc_attr($wid); ?>">Client</label>
+      <input type="search" id="hvac_client_search_<?php echo esc_attr($wid); ?>" placeholder="Search clients (3+ characters)" autocomplete="off">
+      <select id="hvac_client_select_<?php echo esc_attr($wid); ?>"
               onchange="HVACChecklist._onClientSelect('<?php echo esc_attr($wid); ?>')">
         <option value="">— Select Client —</option>
       </select>
@@ -399,9 +475,33 @@ class Public_Checklist {
             file_exists($init_file) ? filemtime($init_file) : SERVICEOS_IP_VERSION,
             true
         );
+
+        self::localize_checklist_script();
+    }
+
+    /**
+     * Nonce the public checklist script sends as X-WP-Nonce.
+     * The shortcode also prints the same wp_rest nonce on data-nonce.
+     */
+    public static function localize_checklist_script() {
+        wp_localize_script('hvac-checklist-core', 'HVACChecklistConfig', [
+            'restUrl'         => rest_url('crm/v1/hvac/checklist-submit'),
+            'restNonce'       => wp_create_nonce('wp_rest'),
+            'clientSearchUrl' => rest_url('crm/v1/hvac/client-search'),
+            'businessId'      => (int) get_option('service_os_crm_business_id', 0),
+        ]);
     }
 
     public static function handle_submission($request) {
+        $limited = self::enforce_rate_limit('hvac_submit', self::SUBMIT_LIMIT, self::SUBMIT_WINDOW);
+        if ($limited !== true) {
+            return $limited;
+        }
+        $nonce = self::verify_submit_nonce($request);
+        if (is_wp_error($nonce)) {
+            return $nonce;
+        }
+
         $params = $request->get_json_params();
         if (!$params) {
             $raw = $request->get_body();
@@ -432,28 +532,89 @@ class Public_Checklist {
         return rest_ensure_response($response);
     }
 
+    /**
+     * Logged-in administrators only. Anonymous callers get 401; authenticated
+     * callers without SUBMISSIONS_CAPABILITY get 403.
+     *
+     * @param mixed $request Unused. Present so WordPress can pass the REST request.
+     * @return true|\WP_Error
+     */
+    public static function can_read_submissions($request = null) {
+        unset($request);
+        if (!is_user_logged_in()) {
+            return new \WP_Error(
+                'rest_not_logged_in',
+                'Authentication required.',
+                ['status' => 401]
+            );
+        }
+        if (!current_user_can(self::SUBMISSIONS_CAPABILITY)) {
+            return new \WP_Error(
+                'rest_forbidden',
+                'Sorry, you are not allowed to view checklist submissions.',
+                ['status' => 403]
+            );
+        }
+        return true;
+    }
+
     public static function handle_get_submissions($request) {
-        global $wpdb;
-        $table = $wpdb->prefix . 'hvac_submissions';
-        $per_page = absint($request->get_param('per_page')) ?: 20;
-        $page = max(1, absint($request->get_param('page')) ?: 1);
+        $paging = self::submission_pagination($request);
+        if (is_wp_error($paging)) {
+            return $paging;
+        }
+        list($page, $per_page) = $paging;
         $offset = ($page - 1) * $per_page;
 
-        $total = (int) $wpdb->get_var("SELECT COUNT(*) FROM {$table}");
+        $empty = [
+            'data'     => [],
+            'total'    => 0,
+            'page'     => $page,
+            'per_page' => $per_page,
+        ];
 
-        $submissions = $wpdb->get_results($wpdb->prepare(
-            "SELECT s.*, u.display_name AS technician_name
+        global $wpdb;
+        $wpdb->suppress_errors(true);
+
+        $table = $wpdb->prefix . 'hvac_submissions';
+        $clients_table = $wpdb->prefix . 'crm_clients';
+        $select = self::submission_select_sql($table);
+        if ($select === '' || !self::table_exists($clients_table)) {
+            $wpdb->suppress_errors(false);
+            return rest_ensure_response($empty);
+        }
+
+        $business_id = self::site_business_id();
+        $where = self::submission_scope_sql();
+        $total = (int) $wpdb->get_var($wpdb->prepare(
+            "SELECT COUNT(*)
              FROM {$table} s
-             LEFT JOIN {$wpdb->users} u ON s.technician_id = u.ID
-             ORDER BY s.created_at DESC
-             LIMIT %d OFFSET %d",
-            $per_page, $offset
+             LEFT JOIN {$clients_table} c ON s.client_id = c.id
+             WHERE {$where}",
+            $business_id,
+            $business_id
         ));
 
-        error_log('[HVAC] GET submissions: total=' . $total . ', returning=' . count($submissions) . ', page=' . $page . ', per_page=' . $per_page);
+        $rows = $wpdb->get_results($wpdb->prepare(
+            "SELECT {$select}, u.display_name AS technician_name
+             FROM {$table} s
+             LEFT JOIN {$wpdb->users} u ON s.technician_id = u.ID
+             LEFT JOIN {$clients_table} c ON s.client_id = c.id
+             WHERE {$where}
+             ORDER BY s.created_at DESC
+             LIMIT %d OFFSET %d",
+            $business_id,
+            $business_id,
+            $per_page,
+            $offset
+        ));
+
+        $wpdb->suppress_errors(false);
+
+        $data = self::shape_submission_rows($rows);
 
         return rest_ensure_response([
-            'data'     => $submissions,
+            'data'     => $data,
             'total'    => $total,
             'page'     => $page,
             'per_page' => $per_page,
@@ -461,68 +622,220 @@ class Public_Checklist {
     }
 
     public static function handle_get_submission_detail($request) {
-        global $wpdb;
-
         $submission_id = absint($request->get_param('id'));
         if ($submission_id === 0) {
             return new \WP_Error('rest_not_found', 'Submission not found.', ['status' => 404]);
         }
 
-        $sub_table = $wpdb->prefix . 'hvac_submissions';
-        $items_table = $wpdb->prefix . 'hvac_unit_items';
-        $signoffs_table = $wpdb->prefix . 'hvac_signoffs';
+        global $wpdb;
+        $wpdb->suppress_errors(true);
 
-        $submission = $wpdb->get_row($wpdb->prepare(
-            "SELECT s.*, u.display_name AS technician_name
-             FROM {$sub_table} s
-             LEFT JOIN {$wpdb->users} u ON s.technician_id = u.ID
-             WHERE s.id = %d",
-            $submission_id
-        ));
-
-        if (!$submission) {
+        $table = $wpdb->prefix . 'hvac_submissions';
+        $clients_table = $wpdb->prefix . 'crm_clients';
+        $select = self::submission_select_sql($table);
+        if ($select === '' || !self::table_exists($clients_table)) {
+            $wpdb->suppress_errors(false);
             return new \WP_Error('rest_not_found', 'Submission not found.', ['status' => 404]);
         }
 
-        $submission->units = $wpdb->get_results($wpdb->prepare(
-            "SELECT * FROM {$items_table} WHERE submission_id = %d ORDER BY unit_number",
-            $submission_id
+        $business_id = self::site_business_id();
+        $where = self::submission_scope_sql();
+        $row = $wpdb->get_row($wpdb->prepare(
+            "SELECT {$select}, u.display_name AS technician_name
+             FROM {$table} s
+             LEFT JOIN {$wpdb->users} u ON s.technician_id = u.ID
+             LEFT JOIN {$clients_table} c ON s.client_id = c.id
+             WHERE s.id = %d AND {$where}",
+            $submission_id,
+            $business_id,
+            $business_id
         ));
 
-        $submission->signoffs = $wpdb->get_results($wpdb->prepare(
-            "SELECT * FROM {$signoffs_table} WHERE submission_id = %d",
-            $submission_id
-        ));
+        if (!$row) {
+            $wpdb->suppress_errors(false);
+            return new \WP_Error('rest_not_found', 'Submission not found.', ['status' => 404]);
+        }
+
+        $shaped = self::shape_submission_rows([$row]);
+        $submission = $shaped[0];
+        $submission['units'] = self::child_rows(
+            $wpdb->prefix . 'hvac_unit_items',
+            $submission_id,
+            self::UNIT_COLUMNS,
+            'unit_number'
+        );
+        $submission['signoffs'] = self::child_rows(
+            $wpdb->prefix . 'hvac_signoffs',
+            $submission_id,
+            self::SIGNOFF_COLUMNS,
+            'id'
+        );
+
+        $wpdb->suppress_errors(false);
 
         return rest_ensure_response($submission);
     }
 
-    public static function handle_client_search($request) {
-        global $wpdb;
-        $q = sanitize_text_field($request->get_param('q') ?? '');
-        $business_id = (int) get_option('service_os_crm_business_id', 0);
+    const CLIENT_SEARCH_MIN_LENGTH = 3;
+    const CLIENT_SEARCH_LIMIT = 30;
+    const CLIENT_SEARCH_WINDOW = 300;
+    const SUBMIT_LIMIT = 5;
+    const SUBMIT_WINDOW = 600;
 
+    public static function handle_client_search($request) {
+        $limited = self::enforce_rate_limit('hvac_client_search', self::CLIENT_SEARCH_LIMIT, self::CLIENT_SEARCH_WINDOW);
+        if ($limited !== true) {
+            return $limited;
+        }
+
+        $q = sanitize_text_field($request->get_param('q') ?? '');
+        $length = function_exists('mb_strlen') ? mb_strlen($q) : strlen($q);
+        if ($length < self::CLIENT_SEARCH_MIN_LENGTH) {
+            return new \WP_Error(
+                'rest_invalid_param',
+                'Search query must be at least 3 characters.',
+                ['status' => 400]
+            );
+        }
+
+        global $wpdb;
+        $business_id = (int) get_option('service_os_crm_business_id', 0);
         $clients_table = $wpdb->prefix . 'crm_clients';
-        if ($wpdb->get_var("SHOW TABLES LIKE '{$clients_table}'") !== $clients_table) {
+        if (!self::public_clients_table_ready($clients_table)) {
             return rest_ensure_response([]);
         }
 
-        if (empty($q) || strlen($q) < 2) {
+        $previous = $wpdb->suppress_errors(true);
+        $columns = $wpdb->get_col('SHOW COLUMNS FROM `' . $clients_table . '`');
+        $wpdb->suppress_errors($previous);
+        if (!is_array($columns)) {
+            $columns = [];
+        }
+
+        $search_columns = [];
+        foreach (['first_name', 'last_name', 'company_name', 'company'] as $col) {
+            if (in_array($col, $columns, true)) {
+                $search_columns[] = $col;
+            }
+        }
+        if (empty($search_columns)) {
             return rest_ensure_response([]);
         }
 
         $like = '%' . $wpdb->esc_like($q) . '%';
-        $results = $wpdb->get_results($wpdb->prepare(
-            "SELECT id, first_name, last_name, email, company, address
-             FROM {$clients_table}
-             WHERE business_id = %d
-               AND (first_name LIKE %s OR last_name LIKE %s OR email LIKE %s OR company LIKE %s)
-             ORDER BY last_name, first_name
-             LIMIT 10",
-            $business_id, $like, $like, $like, $like
-        ));
+        $where = [];
+        $args = [$business_id];
+        foreach ($search_columns as $col) {
+            $where[] = '`' . $col . '` LIKE %s';
+            $args[] = $like;
+        }
+        $select_columns = array_merge(['id'], $search_columns);
+        $select = implode(', ', array_map(function ($col) {
+            return '`' . $col . '`';
+        }, $select_columns));
+        $order = '`' . $select_columns[0] . '`';
+        if (in_array('last_name', $search_columns, true) && in_array('first_name', $search_columns, true)) {
+            $order = '`last_name`, `first_name`';
+        }
+
+        $sql = "SELECT {$select}
+                FROM {$clients_table}
+                WHERE `business_id` = %d
+                  AND (" . implode(' OR ', $where) . ")
+                ORDER BY {$order}
+                LIMIT 10";
+        $rows = $wpdb->get_results($wpdb->prepare($sql, ...$args));
+
+        $results = [];
+        foreach (is_array($rows) ? $rows : [] as $row) {
+            $row = is_array($row) ? $row : (array) $row;
+            $name = self::client_display_name($row);
+            if ($name === '' || !isset($row['id'])) {
+                continue;
+            }
+            $results[] = [
+                'id'   => (int) $row['id'],
+                'name' => $name,
+            ];
+        }
 
         return rest_ensure_response($results);
+    }
+
+    /**
+     * Public form endpoints are limited per connecting address.
+     * REMOTE_ADDR is used on purpose; forwarded headers can be spoofed to reset the bucket.
+     *
+     * @return true|\WP_REST_Response
+     */
+    private static function enforce_rate_limit($bucket, $max, $window) {
+        $ip = self::request_ip();
+        $blog = function_exists('get_current_blog_id') ? (int) get_current_blog_id() : 0;
+        $key = 'hvac_rl_' . preg_replace('/[^a-z0-9_]/i', '', (string) $bucket) . '_' . md5($blog . '|' . $ip);
+        $now = time();
+        $state = get_transient($key);
+        if (!is_array($state) || empty($state['reset']) || (int) $state['reset'] <= $now) {
+            $state = [
+                'count' => 0,
+                'reset' => $now + (int) $window,
+            ];
+        }
+        if ((int) $state['count'] >= (int) $max) {
+            $retry = max(1, (int) $state['reset'] - $now);
+            $response = new \WP_REST_Response([
+                'code'    => 'rest_rate_limited',
+                'message' => 'Too many requests. Please try again later.',
+                'data'    => ['status' => 429],
+            ], 429);
+            $response->header('Retry-After', (string) $retry);
+            return $response;
+        }
+        $state['count'] = (int) $state['count'] + 1;
+        set_transient($key, $state, max(1, (int) $state['reset'] - $now));
+        return true;
+    }
+
+    private static function verify_submit_nonce($request) {
+        $nonce = $request->get_header('X-WP-Nonce');
+        if (!is_string($nonce) || $nonce === '' || !wp_verify_nonce($nonce, 'wp_rest')) {
+            return new \WP_Error(
+                'rest_forbidden',
+                'Invalid or missing nonce.',
+                ['status' => 403]
+            );
+        }
+        return true;
+    }
+
+    private static function request_ip() {
+        $remote = isset($_SERVER['REMOTE_ADDR']) ? wp_unslash($_SERVER['REMOTE_ADDR']) : '';
+        $ip = sanitize_text_field($remote);
+        if (!is_string($ip) || filter_var($ip, FILTER_VALIDATE_IP) === false) {
+            return '0.0.0.0';
+        }
+        return $ip;
+    }
+
+    private static function client_display_name(array $row) {
+        $first = trim((string) ($row['first_name'] ?? ''));
+        $last = trim((string) ($row['last_name'] ?? ''));
+        $name = trim($first . ' ' . $last);
+        if ($name !== '') {
+            return $name;
+        }
+        $company = trim((string) ($row['company_name'] ?? ($row['company'] ?? '')));
+        return $company;
+    }
+
+    private static function public_clients_table_ready($table) {
+        global $wpdb;
+        if (!is_string($table) || !preg_match('/^[A-Za-z0-9_]+$/', $table)) {
+            return false;
+        }
+        $previous = $wpdb->suppress_errors(true);
+        $found = $wpdb->get_var($wpdb->prepare('SHOW TABLES LIKE %s', $wpdb->esc_like($table)));
+        $wpdb->suppress_errors($previous);
+        return $found === $table;
     }
 
     private static function register_equipment_and_create_deal($payload, $submission_id) {
@@ -669,6 +982,216 @@ class Public_Checklist {
 
     private static function update_schema_version($version) {
         update_option('hvac_schema_version', $version);
+    }
+
+    /**
+     * hvac_submissions has client_id and no business_id. Scope through
+     * crm_clients.business_id for the site option service_os_crm_business_id
+     * (the same option the harness uses; the CRM has no per-user business).
+     *
+     * A submission with no client_id has no tenant key. When that option is a
+     * positive id, those rows are treated as belonging to the one configured
+     * site business. They are not returned when the option is unset.
+     * A client_id that points at another business, or at a missing client, is
+     * outside scope. If crm_clients is missing there is no safe relation, so
+     * callers get an empty list or a 404 rather than an unscoped dump.
+     */
+    private static function submission_scope_sql() {
+        return '(c.business_id = %d OR ((s.client_id IS NULL OR s.client_id = 0) AND %d > 0))';
+    }
+
+    private static function site_business_id() {
+        return (int) get_option('service_os_crm_business_id', 0);
+    }
+
+    /**
+     * @param mixed $request
+     * @return array{0:int,1:int}|\WP_Error
+     */
+    private static function submission_pagination($request) {
+        $page = self::read_positive_int(
+            $request->get_param('page'),
+            1,
+            null
+        );
+        if (is_wp_error($page)) {
+            return $page;
+        }
+        $per_page = self::read_positive_int(
+            $request->get_param('per_page'),
+            self::SUBMISSIONS_PER_PAGE_DEFAULT,
+            self::SUBMISSIONS_PER_PAGE_MAX
+        );
+        if (is_wp_error($per_page)) {
+            return $per_page;
+        }
+        return [$page, $per_page];
+    }
+
+    /**
+     * @param mixed $value
+     * @param int $default
+     * @param int|null $cap
+     * @return int|\WP_Error
+     */
+    private static function read_positive_int($value, $default, $cap) {
+        if ($value === null || $value === '') {
+            $n = (int) $default;
+        } elseif (is_int($value) || (is_string($value) && preg_match('/^[1-9][0-9]*$/', $value))) {
+            $n = (int) $value;
+        } else {
+            return new \WP_Error(
+                'rest_invalid_param',
+                'page and per_page must be positive integers.',
+                ['status' => 400]
+            );
+        }
+        if ($n < 1) {
+            return new \WP_Error(
+                'rest_invalid_param',
+                'page and per_page must be positive integers.',
+                ['status' => 400]
+            );
+        }
+        if ($cap !== null && $n > $cap) {
+            $n = (int) $cap;
+        }
+        return $n;
+    }
+
+    private static function submission_select_sql($table) {
+        $existing = self::table_columns($table);
+        $parts = [];
+        foreach (self::SUBMISSION_COLUMNS as $col) {
+            if ($col === 'raw_json') {
+                continue;
+            }
+            if (in_array($col, $existing, true)) {
+                $parts[] = 's.`' . $col . '`';
+            }
+        }
+        if (!in_array('s.`id`', $parts, true)) {
+            return '';
+        }
+        return implode(', ', $parts);
+    }
+
+    private static function child_rows($table, $submission_id, array $allow, $order_column) {
+        global $wpdb;
+        if (!self::table_exists($table)) {
+            return [];
+        }
+        $existing = self::table_columns($table);
+        $cols = [];
+        foreach ($allow as $col) {
+            if ($col === 'raw_json') {
+                continue;
+            }
+            if (in_array($col, $existing, true)) {
+                $cols[] = $col;
+            }
+        }
+        if (empty($cols)) {
+            return [];
+        }
+        $select = implode(', ', array_map(function ($col) {
+            return '`' . $col . '`';
+        }, $cols));
+        $order = in_array($order_column, $cols, true) ? ' ORDER BY `' . $order_column . '`' : '';
+        $rows = $wpdb->get_results($wpdb->prepare(
+            "SELECT {$select} FROM {$table} WHERE submission_id = %d{$order}",
+            $submission_id
+        ));
+        return self::project_rows($rows, $cols);
+    }
+
+    private static function shape_submission_rows($rows) {
+        $raw = self::as_rows($rows);
+        $projected = self::project_rows($rows, self::SUBMISSION_COLUMNS);
+        $always = [
+            'id', 'ji_property', 'ji_date', 'ji_contract', 'ji_wo', 'ji_tech',
+            'ji_visit', 'property_address', 'technician_id', 'client_id', 'created_at',
+        ];
+        foreach ($projected as $i => $item) {
+            $source = isset($raw[$i]) ? $raw[$i] : [];
+            if (isset($source['technician_name']) && $source['technician_name'] !== null) {
+                $item['technician_name'] = (string) $source['technician_name'];
+            } else {
+                $item['technician_name'] = '';
+            }
+            foreach ($always as $key) {
+                if (!array_key_exists($key, $item)) {
+                    $item[$key] = null;
+                }
+            }
+            unset($item['raw_json']);
+            $projected[$i] = $item;
+        }
+        return $projected;
+    }
+
+    private static function project_rows($rows, array $allow) {
+        $out = [];
+        foreach (self::as_rows($rows) as $row) {
+            $item = [];
+            foreach ($allow as $col) {
+                if ($col === 'raw_json') {
+                    continue;
+                }
+                if (array_key_exists($col, $row)) {
+                    $item[$col] = $row[$col];
+                }
+            }
+            unset($item['raw_json']);
+            $out[] = $item;
+        }
+        return $out;
+    }
+
+    private static function as_rows($rows) {
+        if (!is_array($rows)) {
+            return [];
+        }
+        $out = [];
+        foreach ($rows as $row) {
+            $out[] = is_array($row) ? $row : (array) $row;
+        }
+        return $out;
+    }
+
+    private static function table_exists($table) {
+        global $wpdb;
+        if (!is_string($table) || !preg_match('/^[A-Za-z0-9_]+$/', $table)) {
+            return false;
+        }
+        $previous = $wpdb->suppress_errors(true);
+        $found = $wpdb->get_var($wpdb->prepare('SHOW TABLES LIKE %s', $wpdb->esc_like($table)));
+        $wpdb->suppress_errors($previous);
+        return $found === $table;
+    }
+
+    private static function table_columns($table) {
+        global $wpdb;
+        if (!is_string($table) || !preg_match('/^[A-Za-z0-9_]+$/', $table)) {
+            return [];
+        }
+        $previous = $wpdb->suppress_errors(true);
+        $cols = $wpdb->get_col('SHOW COLUMNS FROM `' . $table . '`');
+        $wpdb->suppress_errors($previous);
+        if (!is_array($cols)) {
+            return [];
+        }
+        $safe = [];
+        foreach ($cols as $col) {
+            $col = (string) $col;
+            if ($col === 'raw_json') {
+                continue;
+            }
+            if (preg_match('/^[A-Za-z0-9_]+$/', $col)) {
+                $safe[] = $col;
+            }
+        }
+        return $safe;
     }
 
     private static function submissions_table_sql() {
