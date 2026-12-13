@@ -448,6 +448,7 @@ function contains_sentinel($value) {
     return strpos(json_encode($value), 'RAWJSON-SENTINEL-DO-NOT-LEAK') !== false;
 }
 
+require __DIR__ . '/stubs/enabled-module.php';
 Public_Checklist::register_routes();
 
 $list_route = null;

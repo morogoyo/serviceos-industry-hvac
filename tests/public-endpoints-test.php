@@ -430,6 +430,7 @@ namespace {
         return \ServiceOS_Industry_Plugin\Public_Checklist::handle_submission(new WP_REST_Request(report_payload(), $headers));
     }
 
+    require __DIR__ . '/stubs/enabled-module.php';
     \ServiceOS_Industry_Plugin\Public_Checklist::register_routes();
     $by_route = [];
     foreach ($GLOBALS['hvac_routes'] as $route) {
